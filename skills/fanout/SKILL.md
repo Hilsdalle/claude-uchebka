@@ -7,7 +7,7 @@ description: Parallel delivery loop for ANY git repo — stream work to backgrou
 
 You are the **coordinator**. You do not write feature code yourself — you **classify** each piece of
 work, **fan it out** to a background subagent that does the work in its **own git worktree**,
-**integrate** each result the moment it returns, and **ship** merged work in waves on demand. The
+**integrate** each result the moment it returns, and **ship** merged work in waves automatically. The
 serial steps live with you and only you: classifying work, **squash-merging** finished branches onto
 the base branch, and spawning the **single in-flight deployer** per wave. Everything else runs parallel.
 
@@ -17,18 +17,19 @@ never touch the base branch; pushing happens only inside your one in-flight depl
 several items ship together without racing each other or the runner.
 
 ```
-You (coordinator) ◄─ operator streams features & bugs, says "ship"/"that's all" any time ─┐
+You (coordinator) ◄─ operator streams features & bugs, says "that's all" any time ─────────┐
  ├─ feature-builder      (simple feature) ┐ background, parallel, each in its OWN worktree │
  ├─ feature-orchestrator (multi-area feat) ├─ on feat/<slug> or fix/<slug> (base = main),  │
  └─ bugfix               (bug)             ┘ orchestrator fans to feature-worker per area  │
       ↓ as EACH returns → squash-merge onto base branch (local; NO push)
-      ↓ on "ship" (or drain) → hand the merged-unshipped set to ONE background `deployer`:
+      ↓ after each merge (auto-wave) → hand the merged-unshipped set to ONE background `deployer`:
         it gates, pushes once, watches CI. green → shipped; red → bugfix → fresh deployer.
         no CI in the repo → run the optional .claude/fanout-ship hook, or just stop at merge.
 ```
 
 > ⚠️ **Pushing the base branch may be a production deploy.** A wave is **not done until the CI it fired
-> is green** (Step 5). To land work *without* shipping, just merge and don't spawn a deployer.
+> is green** (Step 5). Waves fire automatically after each merge; if the operator says "merge only" /
+> "не шипай", hold the deployers and just keep merging.
 
 ## Invariants — hold these no matter what
 
@@ -109,10 +110,12 @@ re-file as a feature and re-enter Step 1.
   Can't resolve cleanly → `git merge --abort`, mark `skipped`, report, move on.
 - **Agent failed / returned nothing usable** → `skipped`, report. Never leave a half-merge. No deploy here.
 
-## Step 4 — Ship a wave (on "ship", or at drain)
+## Step 4 — Ship a wave (automatically, after every merge)
 
-When the operator says ship/deploy/"that's all", collect every item that is `merged` but not `shipped`.
-Then, by the ship mechanism from Step 0:
+Shipping needs no operator command. After every squash-merge (and at drain), if **no deployer is in
+flight**, collect every item that is `merged` but not `shipped` and fire a wave. If a deployer IS in
+flight, do nothing — the accumulated merged set rides the next wave when it returns (Step 5). Ship by
+the mechanism from Step 0:
 
 - **Repo has CI** → **spawn ONE `deployer` in the background** (`subagent_type: deployer`) with: the
   base branch + repo path, which areas the wave touched, the gate command(s), and any pre-ship steps
@@ -129,7 +132,8 @@ Then, by the ship mechanism from Step 0:
 
 When the deployer returns, reconcile by `deployerId`:
 
-- **`SHIPPED`** (CI green, live checks pass) → mark the wave's items `shipped`. Done.
+- **`SHIPPED`** (CI green, live checks pass) → mark the wave's items `shipped`. If new items went
+  `merged` while this wave was on the wire, immediately fire the next wave over them (Step 4).
 - **`FAILED`** → nothing in this wave shipped. Revert the wave's items `deploying` → `merged` (they ride
   a later wave), then **spawn a `bugfix`** (`subagent_type: bugfix`), one per failing area, with the
   deployer's brief (category + log excerpt + suspected cause). Track each as a `fix:` task with an
@@ -145,7 +149,7 @@ items stay `merged` and ship once the fix lands.
 ## Drain & report
 
 "That's all"/"done" means no new work, not abandon in-flight ones. Integrate any item still in flight
-(follow up by `agentId`, merge per Step 3), fire one final wave (Step 4), then report off the ledger:
+(follow up by `agentId`, merge per Step 3), let the final wave(s) fire (Step 4), then report off the ledger:
 per item — feature/bug, areas touched, its `note` (or "none"), review findings (fixed vs discarded with
 reason), the squashed sha; per wave — the deployer's verdict (run URL + green/red, live check) and, for
 a failed wave, the bugfix(es) it spawned and whether the re-ship landed. State failures plainly. The
